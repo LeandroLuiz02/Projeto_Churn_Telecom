@@ -147,47 +147,75 @@ def avaliar_configuracao(config: XGBConfig, variante: str, fold: int, seeds=(cfg
 
 
 # Busca de hiperparâmetros com Optuna
-def suggest_config(trial) -> XGBConfig:
+# Espaços de busca. "padrao" é o usado nas etapas já registradas (NÃO mudar, para manter a comparação).
+# "amplo" estende os limites onde as melhores tentativas encostaram (profundidade 8, colsample ~0,4) e
+# serve para testar se a busca estava limitada pelo espaço. Cada espaço tem seu próprio estudo Optuna.
+ESPACOS = {
+    "padrao": {"max_depth": (2, 8), "colsample_bytree": (0.4, 1.0), "learning_rate": (0.005, 0.3)},
+    "amplo": {"max_depth": (2, 12), "colsample_bytree": (0.2, 1.0), "learning_rate": (0.003, 0.3)},
+}
+
+
+def suggest_config(trial, espaco: str = "padrao") -> XGBConfig:
     """Espaço do slide de Gradient Boosting: taxa de aprendizagem, nº de árvores (parada antecipada),
     subsample, peso mínimo por folha, profundidade máxima, mais amostragem de colunas e regularização."""
+    e = ESPACOS[espaco]
     return XGBConfig(
-        learning_rate=trial.suggest_float("learning_rate", 0.005, 0.3, log=True),
-        max_depth=trial.suggest_int("max_depth", 2, 8),
+        learning_rate=trial.suggest_float("learning_rate", *e["learning_rate"], log=True),
+        max_depth=trial.suggest_int("max_depth", *e["max_depth"]),
         min_child_weight=trial.suggest_float("min_child_weight", 1.0, 50.0, log=True),
         subsample=trial.suggest_float("subsample", 0.5, 1.0),
-        colsample_bytree=trial.suggest_float("colsample_bytree", 0.4, 1.0),
+        colsample_bytree=trial.suggest_float("colsample_bytree", *e["colsample_bytree"]),
         gamma=trial.suggest_float("gamma", 1e-3, 5.0, log=True),
         reg_lambda=trial.suggest_float("reg_lambda", 1e-3, 20.0, log=True),
         reg_alpha=trial.suggest_float("reg_alpha", 1e-3, 10.0, log=True),
     )
 
 
-def make_objective(variante: str, fold: int = 1, seed: int = cfg.SEED, device: str = "cpu"):
-    """Maximiza o KS de VALIDAÇÃO. Só treino e validação são lidos."""
+def make_objective(variante: str, fold: int = 1, seed: int = cfg.SEED, device: str = "cpu",
+                   espaco: str = "padrao", seeds_obj: tuple | None = None):
+    """Maximiza o KS de VALIDAÇÃO. Só treino e validação são lidos.
+
+    `seeds_obj` (ex.: (42, 43, 44)) treina cada tentativa com várias sementes e usa o KS MÉDIO como objetivo.
+    Isso reduz a "maldição do vencedor" (escolher a configuração que teve sorte de semente), ao custo de
+    treinar `len(seeds_obj)` vezes por tentativa. Padrão: uma semente só (como nas etapas já registradas).
+    """
     (X_tr, y_tr), (X_va, y_va) = load_xy(fold, variante).values()
+    seeds_obj = tuple(seeds_obj) if seeds_obj else (seed,)
 
     def objective(trial):
-        c = suggest_config(trial)
-        r = fit(X_tr, y_tr, X_va, y_va, c, seed=seed, device=device)
-        p = predict_proba(r.model, X_va)
-        trial.set_user_attr("val_auroc", float(roc_auc_score(y_va, p)))
-        trial.set_user_attr("n_arvores", r.n_arvores)
+        c = suggest_config(trial, espaco)
+        ks, auc, arv = [], [], []
+        for s in seeds_obj:
+            r = fit(X_tr, y_tr, X_va, y_va, c, seed=s, device=device)
+            p = predict_proba(r.model, X_va)
+            ks.append(ks_score(y_va, p))
+            auc.append(roc_auc_score(y_va, p))
+            arv.append(r.n_arvores)
+        trial.set_user_attr("val_auroc", float(np.mean(auc)))
+        trial.set_user_attr("n_arvores", int(round(np.mean(arv))))
         trial.set_user_attr("config", config_to_dict(c))
-        return ks_score(y_va, p)
+        return float(np.mean(ks))
 
     return objective
 
 
+def _nome_estudo(variante: str, fold: int, espaco: str, seeds_obj) -> str:
+    """Nome do estudo/arquivos. O padrão (espaço "padrao", 1 semente) mantém os nomes antigos."""
+    sufixo = ("" if espaco == "padrao" else f"_{espaco}") + (f"_s{len(seeds_obj)}" if seeds_obj and len(seeds_obj) > 1 else "")
+    return f"{MODELO}_{variante}_fold{fold}{sufixo}"
+
+
 def run_study(variante: str, n_trials: int = 100, fold: int = 1, seed: int = cfg.SEED,
               device: str = "cpu", storage_dir: Path = OPTUNA_DIR, mostrar_progresso: bool = True,
-              timeout: float | None = None):
+              timeout: float | None = None, espaco: str = "padrao", seeds_obj: tuple | None = None):
     """Cria (ou RETOMA) o estudo em SQLite e roda até completar `n_trials` tentativas no total."""
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     storage_dir = Path(storage_dir)
     storage_dir.mkdir(parents=True, exist_ok=True)
-    nome = f"{MODELO}_{variante}_fold{fold}"
+    nome = _nome_estudo(variante, fold, espaco, seeds_obj)
     storage = f"sqlite:///{(storage_dir / (nome + '.db')).as_posix()}"
     try:
         feitas = len(optuna.load_study(study_name=nome, storage=storage).trials)
@@ -198,7 +226,7 @@ def run_study(variante: str, n_trials: int = 100, fold: int = 1, seed: int = cfg
                                 sampler=optuna.samplers.TPESampler(seed=seed + feitas))
     faltam = n_trials - len(study.trials)
     if faltam > 0:
-        study.optimize(make_objective(variante, fold, seed, device), n_trials=faltam,
+        study.optimize(make_objective(variante, fold, seed, device, espaco, seeds_obj), n_trials=faltam,
                        timeout=timeout, show_progress_bar=mostrar_progresso)
     return study
 
@@ -233,10 +261,11 @@ def reavaliar_candidatas(study, variante: str, k: int = 5, seeds=(42, 43, 44), f
     return tab, configs[int(tab.loc[0, "trial"])]
 
 
-def export_trials(study, variante: str, fold: int = 1, out_dir: Path = cfg.REPORTS_TABLES) -> Path:
+def export_trials(study, variante: str, fold: int = 1, out_dir: Path = cfg.REPORTS_TABLES,
+                  espaco: str = "padrao", seeds_obj: tuple | None = None) -> Path:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"optuna_{MODELO}_{variante}_fold{fold}_trials.csv"
+    path = out_dir / f"optuna_{_nome_estudo(variante, fold, espaco, seeds_obj)}_trials.csv"
     trials_table(study).to_csv(path, index=False)
     return path
 
@@ -244,17 +273,22 @@ def export_trials(study, variante: str, fold: int = 1, out_dir: Path = cfg.REPOR
 def etapa_busca(variante: str, etapa: str, n_trials: int = 100, fold: int = 1, k: int = 5,
                 seeds_rerank=(42, 43, 44), seeds_registro=(42, 43, 44), device: str = "cpu",
                 timeout: float | None = None, storage_dir: Path = OPTUNA_DIR,
-                out_dir: Path = cfg.REPORTS_TABLES, mostrar_progresso: bool = True) -> dict:
+                out_dir: Path = cfg.REPORTS_TABLES, mostrar_progresso: bool = True,
+                espaco: str = "padrao", seeds_obj: tuple | None = None) -> dict:
     """Optuna (KS de validação) -> reavalia as k melhores com 3 sementes -> salva a escolhida
-    (`xgboost_melhor_<variante>.json`) -> registra a etapa (o teste entra só no registro)."""
+    (`xgboost_melhor_<variante>[_<espaco>][_s3].json`) -> registra a etapa (o teste entra só no registro).
+
+    `espaco="amplo"` e `seeds_obj=(42, 43, 44)` são opcionais (ver `ESPACOS` e `make_objective`); com os
+    padrões o comportamento é o das etapas já registradas."""
     from .metrics import save_results
 
     out_dir = Path(out_dir)
     study = run_study(variante, n_trials, fold, device=device, storage_dir=storage_dir,
-                      mostrar_progresso=mostrar_progresso, timeout=timeout)
-    export_trials(study, variante, fold, out_dir)
+                      mostrar_progresso=mostrar_progresso, timeout=timeout, espaco=espaco, seeds_obj=seeds_obj)
+    export_trials(study, variante, fold, out_dir, espaco, seeds_obj)
     ranking, melhor = reavaliar_candidatas(study, variante, k, seeds_rerank, fold, device)
-    save_config(melhor, out_dir / f"{MODELO}_melhor_{variante}.json")
+    sufixo = _nome_estudo(variante, fold, espaco, seeds_obj).removeprefix(f"{MODELO}_{variante}_fold{fold}")
+    save_config(melhor, out_dir / f"{MODELO}_melhor_{variante}{sufixo}.json")
     obs = f"melhor de {len(study.trials)} tentativas Optuna; escolha por KS de validação"
     res, saidas = avaliar_configuracao(melhor, variante, fold, seeds_registro, etapa=etapa, obs=obs,
                                        device=device)
@@ -273,8 +307,9 @@ def melhor_etapa(results: pd.DataFrame, etapas, fold: int = 1):
     return tab.loc[0, "etapa"], tab.loc[0, "variante"], tab
 
 
-def etapa_final(config: XGBConfig, variante: str, etapa: str = "E3_final_3folds", folds=(1, 2, 3),
-                seeds=(42, 43, 44), device: str = "cpu", out_dir: Path = cfg.REPORTS_TABLES):
+def etapa_final(config: XGBConfig, variante: str, etapa: str = "E3_final_4folds", folds=tuple(range(1, cfg.K_FOLDS + 1)),
+                seeds=(42, 43, 44), device: str = "cpu", out_dir: Path = cfg.REPORTS_TABLES,
+                salvar_pred: bool = True, bag: bool = True):
     """Retreina a configuração escolhida em cada fold e semente e registra tudo."""
     from .metrics import save_results
 
@@ -286,6 +321,13 @@ def etapa_final(config: XGBConfig, variante: str, etapa: str = "E3_final_3folds"
         saidas[f] = s
     df = pd.concat(frames, ignore_index=True)
     save_results(df, out_dir)
+    if salvar_pred or bag:
+        from . import predicoes
+        if salvar_pred:   # probabilidades de validação/teste -> reports/predictions/ (ensembles, KS fora da amostra, IC)
+            for f, s in saidas.items():
+                predicoes.salvar_predicoes(MODELO, etapa, variante, f, s)
+        if bag:           # média das sementes como etapa própria: <etapa>_bag
+            predicoes.registrar_bag(MODELO, variante, etapa, saidas, out_dir)
     return df, saidas
 
 

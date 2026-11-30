@@ -6,7 +6,7 @@
 * Leandro Luiz de Lima Freitas 
 * Tomás Nascimento Santos
 
-Previsão de churn com redes neurais e modelos de comparação. Etapas feitas: **EDA, particionamento em 3 folds, pré-processamento, métricas compartilhadas, MLP (PyTorch), XGBoost, TabPFN v2, KAN de referência e ChebyshevKAN (TabKAN)**.
+Previsão de churn com redes neurais e modelos de comparação. Etapas feitas: **EDA, particionamento 50/25/25 em 4 folds, pré-processamento, métricas compartilhadas, MLP (PyTorch), XGBoost, TabPFN v2, KAN de referência e ChebyshevKAN (TabKAN)**.
 
 ## Estrutura
 
@@ -20,13 +20,13 @@ Projeto_Churn_Telecom/
 ├── notebooks/
 │   ├── 00_configuracao_ambiente.ipynb    # setup VS Code/Colab
 │   ├── 01_analise_inicial_dados.ipynb    # visão estrutural do dataset
-│   ├── 02_particionamento_dados.ipynb    # 3 folds, oversampling, verificações, salvar
+│   ├── 02_particionamento_dados.ipynb    # 50/25/25 em 4 folds, oversampling, verificações, salvar
 │   ├── 03_eda_treino_fold1.ipynb         # EDA só no treino do Fold 1
 │   ├── 04_preprocessamento.ipynb         # imputação, faixas, one-hot, Min-Max (ajustados só no treino)
-│   ├── 05_mlp.ipynb                      # MLP: escada de evolução E0→E4 (Optuna, 3 folds × 3 sementes)
-│   ├── 06_xgboost.ipynb                  # XGBoost: escada E0→E3 (Optuna, 3 folds × 3 sementes)
+│   ├── 05_mlp.ipynb                      # MLP: escada de evolução E0→E4 (Optuna, 4 folds × 3 sementes)
+│   ├── 06_xgboost.ipynb                  # XGBoost: escada E0→E3 (Optuna, 4 folds × 3 sementes)
 │   ├── 07_tabpfn.ipynb                   # TabPFN v2: escada E0→E4 (sem busca; varia a entrada)
-│   ├── 08_kan.ipynb                      # KAN: referência E0 nos três folds
+│   ├── 08_kan.ipynb                      # KAN: referência E0 nos quatro folds
 │   └── 09_tabkan.ipynb                   # TabKAN: ChebyshevKAN de grau 3
 ├── src/
 │   ├── config.py       # caminhos, semente, colunas, rotação dos folds
@@ -51,7 +51,6 @@ Regra de ouro: **lógica em `src/`, notebooks só chamam e mostram**. Assim o me
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-nbstripout --install                                   # uma vez: Git ignora saídas de notebook
 python -m src.split_data                               # (opcional) regenera os folds pelo terminal
 ```
 
@@ -59,8 +58,9 @@ python -m src.split_data                               # (opcional) regenera os 
 
 ## Particionamento
 
-- 3 folds estratificados pelo alvo; rotação: fold 1 → treino=1/val=2/teste=3; fold 2 → 2/3/1; fold 3 → 3/1/2.
-- Oversampling (repetição aleatória da classe minoritária) **só em treino e validação** → 50%/50%.
+Esquema de divisão dos dados (50% treino / 25% validação / 25% teste por classe), repetido em **4 folds** em rotação:
+- Cada classe é dividida em 4 blocos estratificados de 25%. Em cada fold, **treino = 2 blocos, validação = 1 bloco e teste = 1 bloco**: fold 1 → treino=1+2, val=3, teste=4; fold 2 → 2+3 / 4 / 1; fold 3 → 3+4 / 1 / 2; fold 4 → 4+1 / 2 / 3. Todo registro é teste (e validação) em exatamente um fold.
+- Oversampling (repetição aleatória da classe minoritária) **depois** de montar os conjuntos e **só em treino e validação** → 50%/50%. Repetir antes de dividir colocaria cópias da mesma linha em conjuntos diferentes.
 - Teste: linhas originais, sem repetição, proporção real (~26,5% de churn).
 - `ids_origem.csv` rastreia cada linha (`id_origem` = linha no CSV original; `repetido` marca as cópias).
 - Os `X_*` guardam features **brutas**. Imputação, codificação e normalização devem ser **ajustadas no treino** de cada fold e aplicadas em validação/teste.
@@ -89,7 +89,7 @@ X_te, y_te = load_partition(1, "teste")
 
 ## Plano
 
-Hiperparâmetros só com o Fold 1 → melhores modelos retreinados nos Folds 2 e 3 → média e desvio padrão das métricas (KS principal, AUROC, F1, recall, precision, MSE).
+Hiperparâmetros só com o Fold 1 → melhores modelos retreinados nos Folds 2, 3 e 4 → média e desvio padrão das métricas (KS principal, AUROC, F1, recall, precision, MSE).
 
 ## Registro de resultados e evolução para os modelos
 
@@ -110,25 +110,25 @@ plot_evolution(load_results(), "xgboost", metric="ks", fold=1)
 ## MLP (`notebooks/05_mlp.ipynb`)
 
 Escada: E0 (rede pequena, todas as variáveis) → E1 (+faixas) → E2/E3 (busca Optuna em `neural`/`neural_faixas`, 100 tentativas, perda cross-entropy vs MSE como hiperparâmetro)
-→ E4 (melhor configuração em 3 folds × 3 sementes). A busca leva ~15–40 min por variante em CPU e **retoma** se for interrompida (estudos em `models/optuna/`, fora do Git).
+→ E4 (melhor configuração em 4 folds × 3 sementes). A busca leva ~15–40 min por variante em CPU e **retoma** se for interrompida (estudos em `models/optuna/`, fora do Git).
 Os CSV/JSON de `reports/tables/` são versionados.
 ## XGBoost (`notebooks/06_xgboost.ipynb`)
 
 Escada: E0 (padrão da biblioteca, `arvore` com categóricas nativas) → E1 (Optuna em `arvore`) → E2 (Optuna em `neural`, one-hot)
-→ E3 (melhor entre E1/E2 pelo KS de validação, 3 folds × 3 sementes). Parada antecipada pela log-loss de validação (paciência 20).
+→ E3 (melhor entre E1/E2 pelo KS de validação, 4 folds × 3 sementes). Parada antecipada pela log-loss de validação (paciência 20).
 Roda em ~3 min em CPU.
 
 ## TabPFN v2 (`notebooks/07_tabpfn.ipynb`)
 
 Transformer pré-treinado: o treino entra como contexto, sem gradiente e sem busca de hiperparâmetros. A escada varia a entrada:
 E0 (`neural`) → E1 (`arvore`, categóricas nativas) → E2 (contexto sem as cópias do oversampling) → E3 (32 membros no ensemble)
-→ E4 (melhor pelo KS de validação, 3 folds × 3 sementes).
+→ E4 (melhor pelo KS de validação, 4 folds × 3 sementes).
 - A versão é fixada em **v2** (`ModelVersion.V2`). Os pesos do v2 baixam do HuggingFace sem token; as versões 2.5+ (padrão do pacote) exigem licença.
 - **Colab com GPU** (T4) recomendado. Em CPU funciona, mais devagar.
 
 ## KAN (`notebooks/08_kan.ipynb`)
 
-A etapa `E0_baseline` usa a variante `neural`, uma camada oculta de 10 unidades e splines lineares com três intervalos. A configuração é fixa nos três folds, com semente 42. A parada antecipada seleciona a época pela perda de validação, com paciência de 15 épocas.
+A etapa `E0_baseline` usa a variante `neural`, uma camada oculta de 10 unidades e splines lineares com três intervalos. A configuração é fixa nos quatro folds, com semente 42. A parada antecipada seleciona a época pela perda de validação, com paciência de 15 épocas.
 
 O notebook registra as curvas de aprendizagem e salva as métricas de treino e validação em `reports/tables/resultados_kan.csv`. O KS médio de validação foi 0,5195. A comparação com a MLP de referência usa o fold 1, que tem registro da mesma etapa, variante e semente. O teste fica reservado para a avaliação final.
 

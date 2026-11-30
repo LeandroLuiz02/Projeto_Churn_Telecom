@@ -1,8 +1,9 @@
-"""Particionamento em 3 folds (treino/validação/teste).
+"""Particionamento 50/25/25 em 4 folds (treino/validação/teste).
 
-Esquema aplicado a cada fold:
-  1. Separa-se por classe e divide-se cada classe em K partes estratificadas.
-  2. Treino = parte `i`, validação = parte `i+1`, teste = parte `i+2` (rotação cíclica).
+Esquema dos slides (Classe 1 e Classe 2: 50% / 25% / 25%), repetido em rotação:
+  1. Separa-se por classe e divide-se cada classe em K=4 blocos estratificados de 25%.
+  2. Treino = 2 blocos consecutivos (50%), validação = o bloco seguinte (25%),
+     teste = o último bloco (25%), em rotação cíclica (ver `config.roles_for_fold`).
   3. Oversampling (repetição aleatória da classe minoritária) SÓ em treino e
      validação, até igualar a classe majoritária (50%/50%).
   4. Teste fica com as linhas originais, sem repetição, na proporção real.
@@ -34,9 +35,9 @@ log = logging.getLogger("split_data")
 
 # Construção
 def make_folds(df: pd.DataFrame, k: int = cfg.K_FOLDS, seed: int = cfg.SEED) -> list[np.ndarray]:
-    """Divide `df` em `k` folds disjuntos e estratificados pelo alvo.
+    """Divide `df` em `k` blocos disjuntos e estratificados pelo alvo.
 
-    Retorna uma lista de `k` arrays com os `id_origem` de cada fold.
+    Retorna uma lista de `k` arrays com os `id_origem` de cada bloco (bloco 1 = posição 0).
     """
     skf = StratifiedKFold(n_splits=k, shuffle=True, random_state=seed)
     ids = df.index.to_numpy()
@@ -74,15 +75,20 @@ def build_partitions(
 ) -> dict[int, dict[str, pd.DataFrame]]:
     """Gera {fold: {"treino": df, "validacao": df, "teste": df}} (fold 1-based).
 
+    Ordem das etapas (slides 31–33): 1) separar as classes, 2) dividir cada classe em blocos,
+    3) montar treino/validação/teste e SÓ ENTÃO repetir a minoria em treino e validação.
+    Repetir antes de dividir colocaria cópias da mesma linha em conjuntos diferentes (contaminação).
+
     Cada DataFrame tem as colunas originais + `id_origem` + `repetido`.
     """
-    folds = make_folds(df, k, seed)
+    blocks = make_folds(df, k, seed)
     oversample = {"treino": oversample_train, "validacao": oversample_val, "teste": False}
     parts: dict[int, dict[str, pd.DataFrame]] = {}
     for fold in range(1, k + 1):
         parts[fold] = {}
-        for j, (name, fold_no) in enumerate(cfg.roles_for_fold(fold, k).items()):
-            sub = df.loc[folds[fold_no - 1]].reset_index()   # traz id_origem para coluna
+        for j, (name, block_nos) in enumerate(cfg.roles_for_fold(fold, k).items()):
+            ids = np.concatenate([blocks[b - 1] for b in block_nos])      # junta os blocos ANTES do oversampling
+            sub = df.loc[ids].reset_index()   # traz id_origem para coluna
             sub["repetido"] = False
             sub_seed = seed + 100 * fold + j
             if oversample[name]:
@@ -105,7 +111,8 @@ def verify_partitions(
     """
     all_ids = set(df.index)
     global_rate = (df[cfg.TARGET] == cfg.POSITIVE_CLASS).mean()
-    rows, test_ids_all = [], []
+    k = len(parts)
+    rows, test_ids_all, val_ids_all = [], [], []
 
     for fold, sets in parts.items():
         uniq = {name: set(p[cfg.ID_COL]) for name, p in sets.items()}
@@ -118,6 +125,15 @@ def verify_partitions(
         # 2) Cobertura total: cada registro original em exatamente um conjunto
         assert set().union(*uniq.values()) == all_ids, f"Fold {fold}: registros faltando/sobrando"
 
+        # 2b) Tamanhos 50/25/25 (registros únicos): treino=2 blocos, validação=1, teste=1
+        for name, blocks_used in cfg.roles_for_fold(fold, k).items():
+            frac = len(blocks_used) / k
+            real = len(uniq[name]) / len(all_ids)
+            assert abs(real - frac) <= 0.005, f"Fold {fold}: {name} tem {real:.3f} dos registros (esperado {frac:.3f})"
+            orig = sets[name][~sets[name]["repetido"]]
+            rate_o = (orig[cfg.TARGET] == cfg.POSITIVE_CLASS).mean()
+            assert abs(rate_o - global_rate) <= 0.01, f"Fold {fold}: {name} (únicos) fora da proporção original de churn"
+
         # 3) Teste: sem oversampling e proporção original
         t = sets["teste"]
         assert not t["repetido"].any(), f"Fold {fold}: teste tem linhas repetidas"
@@ -125,6 +141,7 @@ def verify_partitions(
         rate_t = (t[cfg.TARGET] == cfg.POSITIVE_CLASS).mean()
         assert abs(rate_t - global_rate) <= tol_prop, f"Fold {fold}: teste fora da proporção original"
         test_ids_all.append(uniq["teste"])
+        val_ids_all.append(uniq["validacao"])
 
         # 4) Treino/validação balanceados 50/50 quando há oversampling
         for name, flag in (("treino", oversample_train), ("validacao", oversample_val)):
@@ -148,9 +165,11 @@ def verify_partitions(
                 "pct_churn": round(100 * n_pos / len(p), 2),
             })
 
-    # 6) Entre folds, os testes são disjuntos e cobrem o dataset inteiro
+    # 6) Entre folds, os testes são disjuntos e cobrem o dataset inteiro (idem para as validações)
     assert sum(len(s) for s in test_ids_all) == len(all_ids) and set().union(*test_ids_all) == all_ids, \
         "Os conjuntos de teste dos folds não particionam o dataset"
+    assert sum(len(s) for s in val_ids_all) == len(all_ids) and set().union(*val_ids_all) == all_ids, \
+        "Os conjuntos de validação dos folds não particionam o dataset"
 
     return pd.DataFrame(rows)
 
@@ -204,6 +223,8 @@ def save_partitions(
     manifest = {
         "seed": seed,
         "k_folds": len(parts),
+        "esquema": "50/25/25 por classe; treino=2 blocos, validacao=1, teste=1 (rotacao)",
+        "blocos_treino": cfg.TRAIN_BLOCKS,
         "rotacao": {f: cfg.roles_for_fold(f, len(parts)) for f in parts},
         "oversampling": {"treino": cfg.OVERSAMPLE_TRAIN, "validacao": cfg.OVERSAMPLE_VAL, "teste": False},
         "alvo": {"coluna": cfg.TARGET, "positivo(1)": cfg.POSITIVE_CLASS},

@@ -35,10 +35,15 @@ from .metrics import evaluate_sets, ks_score
 from .preprocess import load_preprocessed
 
 ACTIVATIONS = ("logistic", "tanh", "relu")
-OPTIMIZERS = ("adam", "rmsprop", "sgd", "adadelta")
+OPTIMIZERS = ("adam", "rmsprop", "sgd", "adadelta", "adamw")
 LOSSES = ("cross_entropy", "mse")
+# Agendadores de taxa de aprendizagem (opcionais; "nenhum" = taxa constante, como nas etapas já registradas):
+#   plateau : reduz a taxa pela metade quando a perda de validação estagna (paciência = PACIENCIA // 4 épocas)
+#   cosseno : decai de `lr` até 1% de `lr` em `epocas_cosseno` épocas e depois fica constante
+SCHEDULERS = ("nenhum", "plateau", "cosseno")
 # Faixa da taxa de aprendizagem por otimizador (Adadelta usa escala própria, padrão lr=1.0)
-LR_RANGE = {"adam": (1e-4, 1e-2), "rmsprop": (1e-4, 1e-2), "sgd": (1e-3, 1e-1), "adadelta": (0.1, 2.0)}
+LR_RANGE = {"adam": (1e-4, 1e-2), "rmsprop": (1e-4, 1e-2), "sgd": (1e-3, 1e-1), "adadelta": (0.1, 2.0),
+            "adamw": (1e-4, 1e-2)}
 MAX_EPOCAS = 10_000
 PACIENCIA = 20
 # Sem um limite mínimo, otimizadores lentos (SGD/Adadelta com taxa baixa) melhoram ~1e-5 por época,
@@ -64,16 +69,22 @@ class MLPConfig:
     max_epocas: int = MAX_EPOCAS
     paciencia: int = PACIENCIA
     min_delta: float = MIN_DELTA      # melhora mínima da perda de validação para contar como progresso
+    nesterov: bool = False            # só SGD com momentum > 0
+    scheduler: str = "nenhum"         # nenhum | plateau | cosseno
+    epocas_cosseno: int = 100         # duração do decaimento do agendador "cosseno"
 
     def __post_init__(self):
         self.neuronios = tuple(int(n) for n in self.neuronios)
         if not 1 <= len(self.neuronios) <= 2:
             raise ValueError("neuronios deve ter 1 ou 2 camadas ocultas")
-        for campo, validos in (("ativacao", ACTIVATIONS), ("otimizador", OPTIMIZERS), ("perda", LOSSES)):
+        for campo, validos in (("ativacao", ACTIVATIONS), ("otimizador", OPTIMIZERS), ("perda", LOSSES),
+                               ("scheduler", SCHEDULERS)):
             if getattr(self, campo) not in validos:
                 raise ValueError(f"{campo}={getattr(self, campo)!r} inválido; use {validos}")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout deve estar em [0, 1)")
+        if self.nesterov and not (self.otimizador == "sgd" and self.momentum > 0):
+            raise ValueError("nesterov exige otimizador='sgd' com momentum > 0")
 
 
 def config_to_dict(c: MLPConfig) -> dict:
@@ -135,8 +146,23 @@ def _make_optimizer(params, c: MLPConfig):
     if c.otimizador == "rmsprop":
         return torch.optim.RMSprop(params, lr=c.lr, weight_decay=c.weight_decay)
     if c.otimizador == "sgd":
-        return torch.optim.SGD(params, lr=c.lr, momentum=c.momentum, weight_decay=c.weight_decay)
+        return torch.optim.SGD(params, lr=c.lr, momentum=c.momentum, weight_decay=c.weight_decay,
+                               nesterov=c.nesterov)
+    if c.otimizador == "adamw":   # decaimento de pesos desacoplado do gradiente (Loshchilov & Hutter)
+        return torch.optim.AdamW(params, lr=c.lr, weight_decay=c.weight_decay)
     return torch.optim.Adadelta(params, lr=c.lr, weight_decay=c.weight_decay)
+
+
+def _make_scheduler(opt, c: MLPConfig):
+    """Agendador de taxa (ou None). `plateau` recebe a perda de validação; `cosseno` avança 1 passo por época."""
+    if c.scheduler == "plateau":
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5,
+                                                          patience=max(1, c.paciencia // 4))
+    if c.scheduler == "cosseno":
+        T = max(1, c.epocas_cosseno)
+        return torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda e: 0.01 + 0.99 * 0.5 * (1 + np.cos(np.pi * min(e, T) / T)))
+    return None
 
 
 def set_seed(seed: int) -> None:
@@ -189,6 +215,7 @@ def _fit(X_tr, y_tr, X_va, y_va, config, seed, device, verbose, registrar_ks) ->
     y_va_np = np.asarray(y_va).ravel()
     model = MLP(Xt.shape[1], config.neuronios, config.ativacao, config.dropout).to(device)
     opt = _make_optimizer(model.parameters(), config)
+    sched = _make_scheduler(opt, config)
     loss_fn = _loss_fn(config.perda)
     gen = torch.Generator().manual_seed(seed)       # ordem dos mini-lotes, reprodutível
 
@@ -215,6 +242,8 @@ def _fit(X_tr, y_tr, X_va, y_va, config, seed, device, verbose, registrar_ks) ->
             break                                   # divergiu (ex.: taxa de aprendizagem alta demais)
         rows.append({"epoca": epoca, "treino_loss": float(soma) / n, "val_loss": val_loss,
                      "val_ks": ks_score(y_va_np, p_v) if registrar_ks else float("nan")})
+        if sched is not None:
+            sched.step(val_loss) if config.scheduler == "plateau" else sched.step()
         if verbose and epoca % 10 == 0:
             print(f"época {epoca:4d} | treino {rows[-1]['treino_loss']:.4f} | val {val_loss:.4f} | KS val {rows[-1]['val_ks']:.4f}")
         if val_loss < best - config.min_delta:
@@ -269,15 +298,24 @@ def avaliar_configuracao(config: MLPConfig, variante: str, fold: int, seeds=(cfg
 
 
 # Busca de hiperparâmetros com Optuna
-def suggest_config(trial) -> MLPConfig:
+ESPACOS = ("padrao", "ampliado")
+
+
+def suggest_config(trial, espaco: str = "padrao") -> MLPConfig:
     """Espaço de busca dos slides: camadas (1-2), neurônios, taxa de aprendizagem, ativação,
-    otimizador, dropout, regularização L2 e a PERDA (cross-entropy vs MSE)."""
+    otimizador, dropout, regularização L2 e a PERDA (cross-entropy vs MSE).
+
+    `espaco="ampliado"` acrescenta AdamW, SGD com Nesterov e agendador de taxa (nenhum/plateau/cosseno).
+    O espaço "padrao" é o das etapas já registradas e não muda (outro espaço = outro estudo Optuna).
+    """
+    ampliado = espaco == "ampliado"
     n1 = trial.suggest_int("neuronios_1", 5, 128, log=True)
     neuronios = (n1,)
     if trial.suggest_int("camadas", 1, 2) == 2:
         neuronios = (n1, trial.suggest_int("neuronios_2", 5, 64, log=True))
-    otim = trial.suggest_categorical("otimizador", list(OPTIMIZERS))
-    return MLPConfig(
+    otim = trial.suggest_categorical("otimizador", list(OPTIMIZERS if ampliado else OPTIMIZERS[:4]))
+    # A ordem das sugestões abaixo é a do espaço original (mantém o sorteio reprodutível no espaço "padrao").
+    c = dict(
         neuronios=neuronios,
         ativacao=trial.suggest_categorical("ativacao", list(ACTIVATIONS)),
         dropout=round(trial.suggest_float("dropout", 0.0, 0.5, step=0.1), 1),
@@ -288,33 +326,56 @@ def suggest_config(trial) -> MLPConfig:
         momentum=trial.suggest_categorical("momentum_sgd", [0.0, 0.9]) if otim == "sgd" else 0.0,
         batch_size=trial.suggest_categorical("batch_size", [32, 64, 128, 256]),
     )
+    if ampliado:
+        if otim == "sgd" and c["momentum"] > 0:
+            c["nesterov"] = trial.suggest_categorical("nesterov", [False, True])
+        c["scheduler"] = trial.suggest_categorical("scheduler", list(SCHEDULERS))
+    return MLPConfig(**c)
 
 
-def make_objective(variante: str, fold: int = 1, seed: int = cfg.SEED, device: str = "cpu"):
-    """Função objetivo do Optuna: maximiza o KS de VALIDAÇÃO. Só treino e validação são lidos."""
+def make_objective(variante: str, fold: int = 1, seed: int = cfg.SEED, device: str = "cpu",
+                   espaco: str = "padrao", seeds_obj: tuple | None = None):
+    """Função objetivo do Optuna: maximiza o KS de VALIDAÇÃO. Só treino e validação são lidos.
+
+    `seeds_obj` (ex.: (42, 43, 44)) treina cada tentativa com várias sementes e usa o KS MÉDIO como
+    objetivo. Com uma semente só, a tentativa "campeã" costuma ser a que teve sorte (maldição do
+    vencedor: no E2 o KS de validação foi 0,521 e o de teste 0,491); a média entre sementes premia
+    configurações estáveis. Custa `len(seeds_obj)` vezes mais por tentativa.
+    """
     import optuna
 
     (X_tr, y_tr), (X_va, y_va) = load_xy(fold, variante).values()
+    seeds_obj = tuple(seeds_obj) if seeds_obj else (seed,)
 
     def objective(trial):
-        c = suggest_config(trial)
-        try:
-            r = fit(X_tr, y_tr, X_va, y_va, c, seed=seed, device=device, registrar_ks=False)
-        except FloatingPointError:
-            raise optuna.TrialPruned("treino divergiu")
-        p = predict_proba(r.model, X_va, device)
-        ks = ks_score(y_va, p)
-        trial.set_user_attr("val_auroc", float(roc_auc_score(y_va, p)))
-        trial.set_user_attr("melhor_epoca", r.best_epoch)
+        c = suggest_config(trial, espaco)
+        ks, auc, ep = [], [], []
+        for s in seeds_obj:
+            try:
+                r = fit(X_tr, y_tr, X_va, y_va, c, seed=s, device=device, registrar_ks=False)
+            except FloatingPointError:
+                raise optuna.TrialPruned("treino divergiu")
+            p = predict_proba(r.model, X_va, device)
+            ks.append(ks_score(y_va, p))
+            auc.append(roc_auc_score(y_va, p))
+            ep.append(r.best_epoch)
+        trial.set_user_attr("val_auroc", float(np.mean(auc)))
+        trial.set_user_attr("melhor_epoca", int(round(np.mean(ep))))
         trial.set_user_attr("config", config_to_dict(c))
-        return ks
+        return float(np.mean(ks))
 
     return objective
 
 
+def _nome_estudo(variante: str, fold: int, espaco: str, seeds_obj) -> str:
+    """Nome do estudo/arquivos. O padrão (espaço "padrao", 1 semente) mantém os nomes antigos."""
+    sufixo = ("" if espaco == "padrao" else f"_{espaco}") + (f"_s{len(seeds_obj)}" if seeds_obj and len(seeds_obj) > 1 else "")
+    return f"mlp_{variante}_fold{fold}{sufixo}"
+
+
 def run_study(variante: str, n_trials: int = 100, fold: int = 1, seed: int = cfg.SEED,
               device: str = "cpu", storage_dir: Path = OPTUNA_DIR, mostrar_progresso: bool = True,
-              timeout: float | None = None):
+              timeout: float | None = None, espaco: str = "padrao", seeds_obj: tuple | None = None):
     """Cria (ou RETOMA) o estudo da variante e roda até completar `n_trials` tentativas no total.
 
     O estudo fica em SQLite (`models/optuna/`, fora do Git); rodar de novo continua de onde parou.
@@ -325,7 +386,7 @@ def run_study(variante: str, n_trials: int = 100, fold: int = 1, seed: int = cfg
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     storage_dir = Path(storage_dir)
     storage_dir.mkdir(parents=True, exist_ok=True)
-    nome = f"mlp_{variante}_fold{fold}"
+    nome = _nome_estudo(variante, fold, espaco, seeds_obj)
     storage = f"sqlite:///{(storage_dir / (nome + '.db')).as_posix()}"
     # A semente do sampler soma o nº de tentativas já feitas: ao retomar, o sorteio continua
     # de onde parou em vez de repetir as primeiras sugestões (reprodutível para o mesmo histórico).
@@ -338,7 +399,7 @@ def run_study(variante: str, n_trials: int = 100, fold: int = 1, seed: int = cfg
         sampler=optuna.samplers.TPESampler(seed=seed + feitas))
     faltam = n_trials - len(study.trials)
     if faltam > 0:
-        study.optimize(make_objective(variante, fold, seed, device), n_trials=faltam,
+        study.optimize(make_objective(variante, fold, seed, device, espaco, seeds_obj), n_trials=faltam,
                        timeout=timeout, show_progress_bar=mostrar_progresso)
     return study
 
@@ -393,27 +454,72 @@ def reavaliar_candidatas(study, variante: str, k: int = 5, seeds=(42, 43, 44), f
 def etapa_busca(variante: str, etapa: str, n_trials: int = 100, fold: int = 1, k: int = 5,
                 seeds_rerank=(42, 43, 44), seeds_registro=(42, 43, 44), device: str = "cpu",
                 timeout: float | None = None, storage_dir: Path = OPTUNA_DIR,
-                out_dir: Path = cfg.REPORTS_TABLES, mostrar_progresso: bool = True) -> dict:
+                out_dir: Path = cfg.REPORTS_TABLES, mostrar_progresso: bool = True,
+                espaco: str = "padrao", seeds_obj: tuple | None = None) -> dict:
     """Uma etapa de busca completa na variante, usando SÓ treino e validação para escolher:
 
     1. Optuna (`n_trials` no total; retoma se já houver tentativas) maximizando o KS de validação;
     2. reavalia as `k` melhores com várias sementes e escolhe a de maior KS médio (desempate AUROC);
     3. salva a configuração (`mlp_melhor_<variante>.json`) e todas as tentativas (CSV);
     4. registra a configuração escolhida na `etapa`, com `seeds_registro` (o teste entra só no registro).
+
+    Opcionais: `espaco="ampliado"` (AdamW, Nesterov, agendador de taxa) e `seeds_obj=(42, 43, 44)`
+    (objetivo = KS médio de várias sementes). Com os padrões, o comportamento é o das etapas já registradas.
     """
     from .metrics import save_results
 
     out_dir = Path(out_dir)
     study = run_study(variante, n_trials, fold, device=device, storage_dir=storage_dir,
-                      mostrar_progresso=mostrar_progresso, timeout=timeout)
-    export_trials(study, variante, fold, out_dir)
+                      mostrar_progresso=mostrar_progresso, timeout=timeout, espaco=espaco, seeds_obj=seeds_obj)
+    export_trials(study, variante, fold, out_dir, espaco, seeds_obj)
     ranking, melhor = reavaliar_candidatas(study, variante, k, seeds_rerank, fold, device)
-    save_config(melhor, out_dir / f"mlp_melhor_{variante}.json")
+    sufixo = _nome_estudo(variante, fold, espaco, seeds_obj).removeprefix(f"mlp_{variante}_fold{fold}")
+    save_config(melhor, out_dir / f"mlp_melhor_{variante}{sufixo}.json")
     obs = f"melhor de {len(study.trials)} tentativas Optuna; escolha por KS de validação"
     res, saidas = avaliar_configuracao(melhor, variante, fold, seeds_registro, etapa=etapa, obs=obs,
                                        device=device)
     save_results(res, out_dir)
     return {"study": study, "ranking": ranking, "config": melhor, "resultados": res, "saidas": saidas}
+
+
+def ablacao_controlada(config_base: MLPConfig, variante: str, campo: str, valores, folds=(1, 2, 3, 4),
+                       seeds=(42, 43, 44), device: str = "cpu") -> pd.DataFrame:
+    """Muda UM campo da configuração (`campo`, ex.: "perda") e mantém o resto igual; só VALIDAÇÃO.
+
+    Devolve KS/AUROC de validação por valor, fold e semente. Compare os valores com a diferença PAREADA
+    (mesmo fold e semente) em vez de olhar só a média: `pareado(tab, campo, a, b)`. Como a validação é usada,
+    o resultado serve para ESCOLHER (o teste não é carregado). Atenção: alguns campos dependem de outros
+    (ex.: trocar `otimizador` pede outra `lr`; `nesterov` exige sgd com momentum), então varie um por vez
+    ou passe `valores` como dicionários {campo: valor, ...} para mudar vários juntos.
+    """
+    rows = []
+    for fold in folds:
+        data = load_xy(fold, variante)
+        (X_tr, y_tr), (X_va, y_va) = data["treino"], data["validacao"]
+        for v in valores:
+            mudanca = v if isinstance(v, dict) else {campo: v}
+            c = config_from_dict({**config_to_dict(config_base), **mudanca})
+            for s in seeds:
+                try:
+                    r = fit(X_tr, y_tr, X_va, y_va, c, seed=s, device=device, registrar_ks=False)
+                except FloatingPointError:
+                    continue
+                p = predict_proba(r.model, X_va, device)
+                rows.append({"valor": str(mudanca if isinstance(v, dict) else v), "fold": fold, "semente": s,
+                             "val_ks": ks_score(y_va, p), "val_auroc": float(roc_auc_score(y_va, p)),
+                             "melhor_epoca": r.best_epoch})
+    return pd.DataFrame(rows)
+
+
+def pareado(tab: pd.DataFrame, a, b, metrica: str = "val_ks") -> dict:
+    """Diferença a - b de `ablacao_controlada`, pareada por (fold, semente): média, erro-padrão e em quantos pares a vence.
+
+    O erro-padrão trata os folds como unidades independentes (média das sementes dentro do fold).
+    """
+    pv = tab.pivot_table(index=["fold", "semente"], columns="valor", values=metrica)
+    d = (pv[str(a)] - pv[str(b)]).groupby("fold").mean()
+    return {"delta_medio": float(d.mean()), "erro_padrao": float(d.std(ddof=1) / np.sqrt(len(d))) if len(d) > 1 else float("nan"),
+            "folds_a_vence": f"{int((d > 0).sum())}/{len(d)}"}
 
 
 def melhor_etapa(results: pd.DataFrame, etapas, fold: int = 1, modelo: str = "mlp"):
@@ -430,9 +536,13 @@ def melhor_etapa(results: pd.DataFrame, etapas, fold: int = 1, modelo: str = "ml
     return tab.loc[0, "etapa"], tab.loc[0, "variante"], tab
 
 
-def etapa_final(config: MLPConfig, variante: str, etapa: str = "E4_final_3folds", folds=(1, 2, 3),
-                seeds=(42, 43, 44), device: str = "cpu", out_dir: Path = cfg.REPORTS_TABLES):
-    """Retreina a configuração escolhida em cada fold e semente e registra tudo (3 folds x sementes)."""
+def etapa_final(config: MLPConfig, variante: str, etapa: str = "E4_final_4folds", folds=tuple(range(1, cfg.K_FOLDS + 1)),
+                seeds=(42, 43, 44), device: str = "cpu", out_dir: Path = cfg.REPORTS_TABLES,
+                salvar_pred: bool = True, bag: bool = True):
+    """Retreina a configuração escolhida em cada fold e semente e registra tudo (todos os folds x sementes).
+
+    Também grava as probabilidades (`salvar_pred`) e a média das sementes como etapa `<etapa>_bag` (`bag`).
+    """
     from .metrics import save_results
 
     frames, saidas = [], {}
@@ -443,14 +553,22 @@ def etapa_final(config: MLPConfig, variante: str, etapa: str = "E4_final_3folds"
         saidas[f] = s
     df = pd.concat(frames, ignore_index=True)
     save_results(df, out_dir)
+    if salvar_pred or bag:
+        from . import predicoes
+        if salvar_pred:   # probabilidades de validação/teste -> reports/predictions/ (ensembles, KS fora da amostra, IC)
+            for f, s in saidas.items():
+                predicoes.salvar_predicoes("mlp", etapa, variante, f, s)
+        if bag:           # média das sementes como etapa própria: <etapa>_bag
+            predicoes.registrar_bag("mlp", variante, etapa, saidas, out_dir)
     return df, saidas
 
 
-def export_trials(study, variante: str, fold: int = 1, out_dir: Path = cfg.REPORTS_TABLES) -> Path:
+def export_trials(study, variante: str, fold: int = 1, out_dir: Path = cfg.REPORTS_TABLES,
+                  espaco: str = "padrao", seeds_obj: tuple | None = None) -> Path:
     """Salva as tentativas em CSV (versionado), já que o banco do Optuna fica fora do Git."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"optuna_mlp_{variante}_fold{fold}_trials.csv"
+    path = out_dir / f"optuna_{_nome_estudo(variante, fold, espaco, seeds_obj)}_trials.csv"
     trials = trials_table(study)
     trials["neuronios"] = trials["neuronios"].map(lambda x: "-".join(map(str, x)) if not isinstance(x, str) else x)
     trials.to_csv(path, index=False)
