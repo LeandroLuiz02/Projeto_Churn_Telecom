@@ -244,6 +244,7 @@ def evolution_table(results: pd.DataFrame, modelo: str, fold: int | None = None,
     (a escada de busca é feita no Fold 1).
     """
     d = _fill_legacy(results[results["modelo"] == _slug(modelo)].copy())
+    d = d[~d["etapa"].str.endswith("_bag")]   # `<etapa>_bag` (média das sementes) não é um degrau da escada
     if fold is not None:
         d = d[d["fold"] == fold]
     if d.empty:
@@ -266,6 +267,7 @@ def plot_evolution(results: pd.DataFrame, modelo: str, metric: str = "ks", fold:
     import matplotlib.pyplot as plt
 
     d = _fill_legacy(results[results["modelo"] == _slug(modelo)].copy())
+    d = d[~d["etapa"].str.endswith("_bag")]   # `<etapa>_bag` (média das sementes) não é um degrau da escada
     if fold is not None:
         d = d[d["fold"] == fold]
     if d.empty:
