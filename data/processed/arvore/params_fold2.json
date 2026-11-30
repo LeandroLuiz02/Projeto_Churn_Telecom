@@ -2,11 +2,11 @@
   "onehot": false,
   "scale": false,
   "bins": false,
-  "TotalCharges_mediana_contingencia": 1444.9250000000002,
+  "TotalCharges_mediana_contingencia": 1431.75,
   "regra_TotalCharges": "tenure == 0 -> 0.0",
   "MonthlyCharges_quartis": [
-    36.4,
-    70.9,
-    90.4
+    39.3125,
+    70.7,
+    90.35
   ]
 }

@@ -2,12 +2,12 @@
   "onehot": true,
   "scale": true,
   "bins": true,
-  "TotalCharges_mediana_contingencia": 1381.8,
+  "TotalCharges_mediana_contingencia": 1398.25,
   "regra_TotalCharges": "tenure == 0 -> 0.0",
   "MonthlyCharges_quartis": [
-    30.475,
-    69.9,
-    89.25
+    35.2,
+    70.6,
+    89.75
   ],
   "minmax": {
     "tenure": {
@@ -15,12 +15,12 @@
       "max": 72.0
     },
     "MonthlyCharges": {
-      "min": 18.4,
+      "min": 18.25,
       "max": 118.65
     },
     "TotalCharges": {
       "min": 0.0,
-      "max": 8547.15
+      "max": 8670.1
     }
   },
   "categorias": {

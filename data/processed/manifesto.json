@@ -1,21 +1,56 @@
 {
   "seed": 42,
-  "k_folds": 3,
+  "k_folds": 4,
+  "esquema": "50/25/25 por classe; treino=2 blocos, validacao=1, teste=1 (rotacao)",
+  "blocos_treino": 2,
   "rotacao": {
     "1": {
-      "treino": 1,
-      "validacao": 2,
-      "teste": 3
+      "treino": [
+        1,
+        2
+      ],
+      "validacao": [
+        3
+      ],
+      "teste": [
+        4
+      ]
     },
     "2": {
-      "treino": 2,
-      "validacao": 3,
-      "teste": 1
+      "treino": [
+        2,
+        3
+      ],
+      "validacao": [
+        4
+      ],
+      "teste": [
+        1
+      ]
     },
     "3": {
-      "treino": 3,
-      "validacao": 1,
-      "teste": 2
+      "treino": [
+        3,
+        4
+      ],
+      "validacao": [
+        1
+      ],
+      "teste": [
+        2
+      ]
+    },
+    "4": {
+      "treino": [
+        4,
+        1
+      ],
+      "validacao": [
+        2
+      ],
+      "teste": [
+        3
+      ]
     }
   },
   "oversampling": {
@@ -30,45 +65,57 @@
   "csv_original_md5": "7f8ecf250fca7ebbceb753c07de41412",
   "formas_X": {
     "treino_fold1": [
-      3450,
+      5176,
       19
     ],
     "validacao_fold1": [
-      3450,
+      2586,
       19
     ],
     "teste_fold1": [
-      2347,
+      1760,
       19
     ],
     "treino_fold2": [
-      3450,
+      5174,
       19
     ],
     "validacao_fold2": [
-      3448,
+      2586,
       19
     ],
     "teste_fold2": [
-      2348,
+      1761,
       19
     ],
     "treino_fold3": [
-      3448,
+      5172,
       19
     ],
     "validacao_fold3": [
-      3450,
+      2588,
       19
     ],
     "teste_fold3": [
-      2348,
+      1761,
+      19
+    ],
+    "treino_fold4": [
+      5174,
+      19
+    ],
+    "validacao_fold4": [
+      2588,
+      19
+    ],
+    "teste_fold4": [
+      1761,
       19
     ]
   },
   "versoes": {
-    "python": "3.13.16",
-    "pandas": "3.0.5",
-    "numpy": "2.5.3"
+    "python": "3.13.6",
+    "pandas": "3.0.6",
+    "numpy": "2.5.4"
   }
 }

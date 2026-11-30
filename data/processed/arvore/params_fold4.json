@@ -1,0 +1,12 @@
+{
+  "onehot": false,
+  "scale": false,
+  "bins": false,
+  "TotalCharges_mediana_contingencia": 1373.6,
+  "regra_TotalCharges": "tenure == 0 -> 0.0",
+  "MonthlyCharges_quartis": [
+    34.25,
+    70.05,
+    89.45
+  ]
+}
