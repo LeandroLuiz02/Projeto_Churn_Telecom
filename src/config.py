@@ -13,13 +13,16 @@ DATA_INTERIM = ROOT / "data" / "interim"
 DATA_PROCESSED = ROOT / "data" / "processed"
 REPORTS_FIGURES = ROOT / "reports" / "figures"
 REPORTS_TABLES = ROOT / "reports" / "tables"
+REPORTS_PREDICTIONS = ROOT / "reports" / "predictions"   # probabilidades por modelo (ver src/predicoes.py)
 LOGS = ROOT / "logs"
 
 RAW_FILE = DATA_RAW / "customer_churn_telecom_services.csv"
 
 # Reprodutibilidade
 SEED = 42          # NÃO mudar depois de começarem os experimentos
-K_FOLDS = 3
+K_FOLDS = 4          # cada classe é dividida em 4 blocos de 25%
+TRAIN_BLOCKS = 2     # treino = 2 blocos (50%); validação = 1 (25%); teste = 1 (25%)
+assert K_FOLDS == TRAIN_BLOCKS + 2, "treino + validação + teste devem usar todos os blocos"
 
 # Dados
 TARGET = "Churn"
@@ -46,7 +49,7 @@ OVERSAMPLE_VAL = True
 
 # Pré-processamento (ajustado SEMPRE e somente no treino de cada fold)
 
-# Variantes geradas (registrar desempenho de forma evolutiva, como pedem os slides):
+# Variantes geradas (registro do desempenho de forma evolutiva):
 #   neural        : one-hot + Min-Max, todas as variáveis originais
 #   neural_faixas : neural + faixas de tenure e MonthlyCharges (variáveis agregadas)
 #   arvore        : só imputação; categóricas permanecem como texto, sem escala
@@ -63,21 +66,29 @@ MONTHLY_BIN_QUANTILES = [0.25, 0.5, 0.75]
 MONTHLY_BIN_LABELS = ["Q1", "Q2", "Q3", "Q4"]
 
 
-def roles_for_fold(fold: int, k: int = K_FOLDS) -> dict:
-    """Rotação cíclica dos folds. `fold` é 1-based.
+def roles_for_fold(fold: int, k: int = K_FOLDS, train_blocks: int = TRAIN_BLOCKS) -> dict:
+    """Rotação cíclica dos blocos (50/25/25). `fold` e os blocos são 1-based.
 
-    fold 1 -> treino=1, validacao=2, teste=3
-    fold 2 -> treino=2, validacao=3, teste=1
-    fold 3 -> treino=3, validacao=1, teste=2
+    Cada valor é a LISTA de blocos usados no conjunto. Com k=4 e 2 blocos de treino:
+
+    fold 1 -> treino=[1, 2], validacao=[3], teste=[4]
+    fold 2 -> treino=[2, 3], validacao=[4], teste=[1]
+    fold 3 -> treino=[3, 4], validacao=[1], teste=[2]
+    fold 4 -> treino=[4, 1], validacao=[2], teste=[3]
+
+    Cada bloco é teste em exatamente um fold (os testes particionam o dataset)
+    e validação em exatamente um fold.
     """
+    assert k == train_blocks + 2, "esperado: treino + 1 bloco de validação + 1 bloco de teste"
+    order = [(fold - 1 + j) % k + 1 for j in range(k)]
     return {
-        "treino": fold,
-        "validacao": fold % k + 1,
-        "teste": (fold + 1) % k + 1,
+        "treino": order[:train_blocks],
+        "validacao": [order[train_blocks]],
+        "teste": [order[train_blocks + 1]],
     }
 
 
 def ensure_dirs() -> None:
     """Cria as pastas que o código gera (idempotente)."""
-    for d in (DATA_INTERIM, DATA_PROCESSED, REPORTS_FIGURES, REPORTS_TABLES, LOGS):
+    for d in (DATA_INTERIM, DATA_PROCESSED, REPORTS_FIGURES, REPORTS_TABLES, REPORTS_PREDICTIONS, LOGS):
         d.mkdir(parents=True, exist_ok=True)
