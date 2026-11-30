@@ -34,7 +34,7 @@ MODELO = "mitra"
 LABEL = "__churn__"
 # O AutoGluon estima ~12,5 GB de RAM para o contexto com oversampling (3.450 linhas x 61 colunas) e recusa treinar
 # no Colab gratuito (~10,7 GB livres). A estimativa é conservadora; liberamos o limite (o erro sugere >= 1,34).
-MAX_MEMORY_RATIO = 1.7
+MAX_MEMORY_RATIO = 2.3
 CHECKPOINT_V1 = "autogluon/mitra-classifier"
 CHECKPOINT_V2 = "autogluon/mitra-classifier-2"   # exige autogluon.tabular>=1.6 e o pacote mitra-finetune
 # Para testar a lógica sem baixar pesos: função (config, seed) -> objeto com fit(X, y, X_va, y_va) e predict_proba(X).
@@ -193,9 +193,13 @@ def config_da_etapa(results: pd.DataFrame, etapa: str, fold: int = 1) -> MitraCo
     return config_from_dict(json.loads(d["hiperparametros"].iloc[0]))
 
 
-def etapa_final(config: MitraConfig, variante: str, etapa: str = "E4_final_3folds", folds=(1, 2, 3),
-                seeds=(42, 43, 44), out_dir: Path = cfg.REPORTS_TABLES):
-    """Reaplica a configuração escolhida em cada fold e semente e registra tudo."""
+def etapa_final(config: MitraConfig, variante: str, etapa: str = "E4_final_4folds",
+                folds=tuple(range(1, cfg.K_FOLDS + 1)), seeds=(42, 43, 44), out_dir: Path = cfg.REPORTS_TABLES,
+                salvar_pred: bool = True, bag: bool = True):
+    """Reaplica a configuração escolhida em cada fold e semente e registra tudo.
+
+    Também grava as probabilidades (`salvar_pred`) e a média das sementes como `<etapa>_bag` (`bag`).
+    """
     from .metrics import save_results
 
     frames, saidas = [], {}
@@ -206,4 +210,11 @@ def etapa_final(config: MitraConfig, variante: str, etapa: str = "E4_final_3fold
         saidas[f] = s
     df = pd.concat(frames, ignore_index=True)
     save_results(df, out_dir)
+    if salvar_pred or bag:
+        from . import predicoes
+        if salvar_pred:
+            for f, sd in saidas.items():
+                predicoes.salvar_predicoes(MODELO, etapa, variante, f, sd)
+        if bag:
+            predicoes.registrar_bag(MODELO, variante, etapa, saidas, out_dir)
     return df, saidas
