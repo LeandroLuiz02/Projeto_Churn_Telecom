@@ -50,6 +50,12 @@ from .preprocess import load_preprocessed
 
 VARIANTE = "arvore"
 MODELO = "stab"
+VARIANTE_FAIXAS = "arvore_faixas"   # `arvore` + 2 tokens categóricos (faixas de tenure e MonthlyCharges)
+BIN_PREFIXOS = ("tenure_faixa_", "MonthlyCharges_faixa_")
+
+
+def _variante(faixas: bool) -> str:
+    return VARIANTE_FAIXAS if faixas else VARIANTE
 POOLINGS = ("mean", "max", "mean_max")
 LOSSES = ("cross_entropy", "mse")
 MAX_EPOCAS = 10_000
@@ -218,21 +224,44 @@ class Codificador:
         return x_num.astype(np.float32), np.stack(cols, axis=1).astype(np.int64)
 
 
-def load_xy(fold: int, conjuntos=("treino", "validacao")) -> dict:
+def _indices_faixas(fold: int, conjunto: str, X_arvore: pd.DataFrame, y_arvore):
+    """Índices (1..k) das faixas de tenure e MonthlyCharges, lidos da variante `neural_faixas` (one-hot).
+
+    As faixas são calculadas no pré-processamento só com o treino do fold. A variante tem as mesmas linhas,
+    na mesma ordem, que a `arvore`: confere o alvo e a correlação do `tenure`.
+    """
+    Xf, yf = load_preprocessed(fold, conjunto, "neural_faixas")
+    if len(Xf) != len(X_arvore) or not np.array_equal(np.asarray(yf).ravel(), np.asarray(y_arvore).ravel()):
+        raise ValueError(f"neural_faixas e arvore não estão alinhadas ({conjunto}, fold {fold})")
+    if np.corrcoef(Xf["tenure"].to_numpy(float), X_arvore["tenure"].to_numpy(float))[0, 1] < 0.999999:
+        raise ValueError(f"tenure diferente entre neural_faixas e arvore ({conjunto}, fold {fold})")
+    idx, card = [], []
+    for pref in BIN_PREFIXOS:
+        cols = [c for c in Xf.columns if c.startswith(pref)]
+        idx.append(Xf[cols].to_numpy().argmax(axis=1) + 1)       # 0 fica reservado para "desconhecida"
+        card.append(len(cols) + 1)
+    return np.stack(idx, axis=1).astype(np.int64), card
+
+
+def load_xy(fold: int, conjuntos=("treino", "validacao"), faixas: bool = False) -> dict:
     """{conjunto: (x_num, x_cat, y)} da variante `arvore`, codificado com estatísticas do TREINO do fold.
 
+    `faixas=True` acrescenta 2 colunas categóricas (faixa de tenure e de MonthlyCharges): 21 tokens.
     Por padrão NÃO carrega o teste. O treino é sempre lido para ajustar o codificador.
     """
     bruto = {c: load_preprocessed(fold, c, VARIANTE) for c in dict.fromkeys(("treino", *conjuntos))}
     cod = Codificador.ajustar(bruto["treino"][0])
-    saida = {}
+    saida, card_bins = {}, []
     for c in conjuntos:
         X, y = bruto[c]
         x_num, x_cat = cod.transformar(X)
         if not np.isfinite(x_num).all():
             raise ValueError(f"NaN/inf nas numéricas de {c} (fold {fold})")
+        if faixas:
+            bins, card_bins = _indices_faixas(fold, c, X, y)
+            x_cat = np.concatenate([x_cat, bins], axis=1)
         saida[c] = (x_num, x_cat, np.asarray(y).ravel())
-    saida["_cardinalidades"] = cod.cardinalidades
+    saida["_cardinalidades"] = cod.cardinalidades + card_bins
     return saida
 
 
@@ -324,13 +353,13 @@ def predict_proba(model: nn.Module, x_num, x_cat, device: str = "cpu", lote: int
 
 # Avaliação
 def avaliar_configuracao(config: STabConfig, fold: int, seeds=(cfg.SEED,), etapa: str = "E0_baseline",
-                         obs: str = "", incluir_teste: bool = True, device: str = "cpu"):
+                         obs: str = "", incluir_teste: bool = True, device: str = "cpu", faixas: bool = False):
     """Treina a configuração em cada semente e devolve (DataFrame de resultados, saídas por semente).
 
     O DataFrame segue o formato de `src.metrics` (uma linha por semente e conjunto). O teste só é
     carregado com `incluir_teste=True` (registro da escada; NUNCA para escolher).
     """
-    data = load_xy(fold, cfg.SET_NAMES if incluir_teste else ("treino", "validacao"))
+    data = load_xy(fold, cfg.SET_NAMES if incluir_teste else ("treino", "validacao"), faixas=faixas)
     card = data.pop("_cardinalidades")
     frames, saidas = [], {}
     for s in seeds:
@@ -338,7 +367,7 @@ def avaliar_configuracao(config: STabConfig, fold: int, seeds=(cfg.SEED,), etapa
         scores = {c: (y, predict_proba(r.model, xn, xc, device)) for c, (xn, xc, y) in data.items()}
         hp = {**config_to_dict(config), "melhor_epoca": r.best_epoch, "epocas_rodadas": r.n_epocas,
               "parou_cedo": r.parou_cedo}
-        frames.append(evaluate_sets(MODELO, VARIANTE, fold, scores, hiperparametros=hp, obs=obs,
+        frames.append(evaluate_sets(MODELO, _variante(faixas), fold, scores, hiperparametros=hp, obs=obs,
                                     etapa=etapa, semente=s))
         saidas[s] = {"fit": r, "scores": scores}
     return pd.concat(frames, ignore_index=True), saidas
@@ -490,19 +519,30 @@ def melhor_etapa(results: pd.DataFrame, etapas, fold: int = 1):
     return _melhor_etapa_mlp(results, etapas, fold=fold, modelo=MODELO)
 
 
-def etapa_final(config: STabConfig, etapa: str = "E3_final_3folds", folds=(1, 2, 3), seeds=(42, 43, 44),
-                device: str = "cpu", out_dir: Path = cfg.REPORTS_TABLES):
-    """Retreina a configuração escolhida em cada fold e semente e registra tudo."""
+def etapa_final(config: STabConfig, etapa: str = "E3_final_4folds", folds=tuple(range(1, cfg.K_FOLDS + 1)),
+                seeds=(42, 43, 44), device: str = "cpu", out_dir: Path = cfg.REPORTS_TABLES,
+                salvar_pred: bool = True, bag: bool = True, faixas: bool = False):
+    """Retreina a configuração escolhida em cada fold e semente e registra tudo.
+
+    Também grava as probabilidades (`salvar_pred`) e a média das sementes como `<etapa>_bag` (`bag`).
+    """
     from .metrics import save_results
 
     frames, saidas = [], {}
     for f in folds:
-        res, s = avaliar_configuracao(config, f, seeds, etapa=etapa,
+        res, s = avaliar_configuracao(config, f, seeds, etapa=etapa, faixas=faixas,
                                       obs="configuração escolhida no Fold 1, retreinada neste fold", device=device)
         frames.append(res)
         saidas[f] = s
     df = pd.concat(frames, ignore_index=True)
     save_results(df, out_dir)
+    if salvar_pred or bag:
+        from . import predicoes
+        if salvar_pred:
+            for f, sd in saidas.items():
+                predicoes.salvar_predicoes(MODELO, etapa, _variante(faixas), f, sd)
+        if bag:
+            predicoes.registrar_bag(MODELO, _variante(faixas), etapa, saidas, out_dir)
     return df, saidas
 
 
